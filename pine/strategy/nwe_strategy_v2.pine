@@ -1,0 +1,200 @@
+//@version=6
+strategy("NWE Strategy V2 - Measurable Backtest", shorttitle="NWE V2 Test", overlay=true,
+     max_bars_back=500,
+     initial_capital=100000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=5,
+     pyramiding=0,
+     process_orders_on_close=true,
+     commission_type=strategy.commission.percent,
+     commission_value=0.05,
+     slippage=2)
+
+// =============================================================================
+// NWE Strategy V2
+// Goal: make the NWE system measurable, reproducible, and easier to compare.
+// - Non-repainting endpoint NWE
+// - Confirmed-bar entries only
+// - RSI / EMA / Volume filters
+// - Date-range filter
+// - ATR risk distance is LOCKED at entry
+// - Fixed Reward/Risk target
+// - Commission + slippage included
+// - On-chart performance dashboard
+// =============================================================================
+
+// ----------------------------
+// Backtest window
+// ----------------------------
+groupTest = "Backtest"
+startTime = input.time(timestamp("01 Jan 2024 00:00 +0000"), "Start", group=groupTest)
+endTime   = input.time(timestamp("31 Dec 2099 23:59 +0000"), "End", group=groupTest)
+inDateRange = time >= startTime and time <= endTime
+
+// ----------------------------
+// NWE
+// ----------------------------
+groupNwe = "NWE"
+h        = input.float(8.0, "Bandwidth", minval=0.1, group=groupNwe)
+mult     = input.float(3.0, "Envelope Multiplier", minval=0.1, group=groupNwe)
+src      = input.source(close, "Source", group=groupNwe)
+lookback = input.int(499, "Lookback", minval=20, maxval=499, group=groupNwe)
+
+// ----------------------------
+// Filters
+// ----------------------------
+groupFilters = "Filters"
+useRsi       = input.bool(true, "Use RSI Filter", group=groupFilters)
+rsiLength    = input.int(14, "RSI Length", minval=2, group=groupFilters)
+rsiLongMax   = input.float(35.0, "LONG: RSI <=", minval=0, maxval=100, group=groupFilters)
+rsiShortMin  = input.float(65.0, "SHORT: RSI >=", minval=0, maxval=100, group=groupFilters)
+
+useEma       = input.bool(true, "Use EMA Trend Filter", group=groupFilters)
+emaFastLen   = input.int(50, "Fast EMA", minval=2, group=groupFilters)
+emaSlowLen   = input.int(200, "Slow EMA", minval=2, group=groupFilters)
+
+useVolume    = input.bool(false, "Use Volume Filter", group=groupFilters)
+volumeLen    = input.int(20, "Volume SMA Length", minval=2, group=groupFilters)
+volumeMult   = input.float(1.20, "Volume >= SMA x", minval=0.1, step=0.05, group=groupFilters)
+
+// ----------------------------
+// Signals
+// ----------------------------
+groupSignal = "Signals"
+signalMode = input.string("Re-entry", "NWE Trigger", options=["Re-entry", "Outer Cross"], group=groupSignal)
+direction  = input.string("Both", "Direction", options=["Both", "Long only", "Short only"], group=groupSignal)
+allowLong  = direction != "Short only"
+allowShort = direction != "Long only"
+
+// ----------------------------
+// Risk / exits
+// ----------------------------
+groupRisk = "Risk / Exit"
+atrLength   = input.int(14, "ATR Length", minval=2, group=groupRisk)
+atrStopMult = input.float(1.5, "Stop ATR x", minval=0.1, step=0.1, group=groupRisk)
+riskReward  = input.float(2.0, "Reward / Risk", minval=0.2, step=0.1, group=groupRisk)
+
+// ----------------------------
+// Gaussian function
+// ----------------------------
+gauss(x, bandwidth) =>
+    math.exp(-(math.pow(x, 2) / (bandwidth * bandwidth * 2.0)))
+
+var weights = array.new_float()
+var float weightSum = na
+
+if barstate.isfirst
+    for i = 0 to 498
+        w = i < lookback ? gauss(i, h) : 0.0
+        array.push(weights, w)
+    weightSum := array.sum(weights)
+
+float nwe = 0.0
+for i = 0 to 498
+    nwe += nz(src[i]) * array.get(weights, i)
+
+nwe := weightSum > 0 ? nwe / weightSum : na
+
+deviation = ta.sma(math.abs(src - nwe), lookback) * mult
+upper = nwe + deviation
+lower = nwe - deviation
+
+// ----------------------------
+// Indicators / filters
+// ----------------------------
+rsi = ta.rsi(src, rsiLength)
+emaFast = ta.ema(src, emaFastLen)
+emaSlow = ta.ema(src, emaSlowLen)
+volSma = ta.sma(volume, volumeLen)
+atr = ta.atr(atrLength)
+
+longRsiOk  = not useRsi or rsi <= rsiLongMax
+shortRsiOk = not useRsi or rsi >= rsiShortMin
+longTrendOk  = not useEma or emaFast > emaSlow
+shortTrendOk = not useEma or emaFast < emaSlow
+volumeOk = not useVolume or volume >= volSma * volumeMult
+
+rawLong  = signalMode == "Re-entry" ? ta.crossover(close, lower) : ta.crossunder(close, lower)
+rawShort = signalMode == "Re-entry" ? ta.crossunder(close, upper) : ta.crossover(close, upper)
+
+longSignal  = inDateRange and barstate.isconfirmed and allowLong and rawLong and longRsiOk and longTrendOk and volumeOk
+shortSignal = inDateRange and barstate.isconfirmed and allowShort and rawShort and shortRsiOk and shortTrendOk and volumeOk
+
+// ----------------------------
+// Entries / locked risk distance
+// Only enter while flat so the test does not hide reversals inside one trade.
+// ----------------------------
+var float lockedRiskDistance = na
+
+if strategy.position_size == 0
+    lockedRiskDistance := na
+
+if longSignal and strategy.position_size == 0
+    lockedRiskDistance := atr * atrStopMult
+    strategy.entry("Long", strategy.long)
+
+if shortSignal and strategy.position_size == 0
+    lockedRiskDistance := atr * atrStopMult
+    strategy.entry("Short", strategy.short)
+
+// ----------------------------
+// Fixed stop / target from entry
+// ----------------------------
+if strategy.position_size > 0 and not na(lockedRiskDistance)
+    longStop   = strategy.position_avg_price - lockedRiskDistance
+    longTarget = strategy.position_avg_price + lockedRiskDistance * riskReward
+    strategy.exit("Long Exit", "Long", stop=longStop, limit=longTarget)
+
+if strategy.position_size < 0 and not na(lockedRiskDistance)
+    shortStop   = strategy.position_avg_price + lockedRiskDistance
+    shortTarget = strategy.position_avg_price - lockedRiskDistance * riskReward
+    strategy.exit("Short Exit", "Short", stop=shortStop, limit=shortTarget)
+
+// Close any remaining position after the selected test window.
+if time > endTime and strategy.position_size != 0
+    strategy.close_all(comment="End of test")
+
+// ----------------------------
+// Visuals
+// ----------------------------
+plot(nwe, "NWE Center", color=color.new(color.gray, 35))
+plot(upper, "NWE Upper", color=color.teal)
+plot(lower, "NWE Lower", color=color.red)
+plot(useEma ? emaFast : na, "EMA Fast", color=color.new(color.blue, 25))
+plot(useEma ? emaSlow : na, "EMA Slow", color=color.new(color.orange, 25))
+
+plotshape(longSignal, title="LONG", text="LONG", style=shape.labelup,
+     location=location.belowbar, color=color.teal, textcolor=color.white, size=size.tiny)
+plotshape(shortSignal, title="SHORT", text="SHORT", style=shape.labeldown,
+     location=location.abovebar, color=color.red, textcolor=color.white, size=size.tiny)
+
+// ----------------------------
+// Performance dashboard
+// ----------------------------
+closedTrades = strategy.closedtrades
+winRate = closedTrades > 0 ? (strategy.wintrades / closedTrades) * 100.0 : na
+profitFactor = math.abs(strategy.grossloss) > 0 ? strategy.grossprofit / math.abs(strategy.grossloss) : na
+
+var table dash = table.new(position.top_right, 2, 7, border_width=1)
+
+if barstate.islast
+    table.cell(dash, 0, 0, "NWE V2", text_color=color.white, bgcolor=color.new(color.blue, 35))
+    table.cell(dash, 1, 0, "BACKTEST", text_color=color.white, bgcolor=color.new(color.blue, 35))
+
+    table.cell(dash, 0, 1, "Closed trades")
+    table.cell(dash, 1, 1, str.tostring(closedTrades))
+
+    table.cell(dash, 0, 2, "Win rate")
+    table.cell(dash, 1, 2, na(winRate) ? "n/a" : str.tostring(winRate, "#.##") + "%")
+
+    table.cell(dash, 0, 3, "Profit factor")
+    table.cell(dash, 1, 3, na(profitFactor) ? "n/a" : str.tostring(profitFactor, "#.##"))
+
+    table.cell(dash, 0, 4, "Net profit")
+    table.cell(dash, 1, 4, str.tostring(strategy.netprofit, "#.##"))
+
+    table.cell(dash, 0, 5, "Net profit %")
+    table.cell(dash, 1, 5, str.tostring(strategy.netprofit_percent, "#.##") + "%")
+
+    table.cell(dash, 0, 6, "Max drawdown %")
+    table.cell(dash, 1, 6, str.tostring(strategy.max_drawdown_percent, "#.##") + "%")
